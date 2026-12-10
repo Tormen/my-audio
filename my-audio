@@ -24,16 +24,15 @@ import sys
 import threading
 import time
 from dataclasses import dataclass
-from typing import Callable, NoReturn, Sequence, cast
+from typing import Callable, Final, NoReturn, Sequence, cast
 
-# __version__ names the release these bytes are BASED on -- only a release
-# commit sets it.  SCRIPT_COMMIT is
-# the commit this file was released from and SCRIPT_RELEASE what `git describe
-# --tags --long` said then; both are written by `my-audio --stamp-version`, so
-# a copy without a .git beside it can still say what it is.
-__version__ = "v0.1"
-SCRIPT_COMMIT = "c34528d"
-SCRIPT_RELEASE = "v0.1-1-gc34528d"
+# SCRIPT_VERSION names the release these bytes are BASED on -- only a release
+# commit sets it (`my-rollout release my-audio`, which does not tag).
+# SCRIPT_COMMIT is the commit that release built on, written by the release
+# (and by --stamp-version), so a copy with no git beside it can still say what
+# it is.
+SCRIPT_VERSION: Final = "v0.1"
+SCRIPT_COMMIT: Final = "c34528d"
 __copyleft__ = "Copyleft (ↄ) 2026 Tormen <tormen@mail.ch>"
 __license__ = "All rights reversed."
 
@@ -106,7 +105,10 @@ them).
                         the default config, to stdout or to a new FILE (an
                         existing one is never overwritten)
   -h, --help            this text
-  --version             version, git's describe and the build id (a hash of
+  --version             the release these bytes are based on, how many
+                        commits past its release commit they are (in this
+                        tool's own git checkout; elsewhere the commit
+                        stamped in the file) and the build id (a hash of
                         this file)
   --run-tests [FILTER]  the self-test; FILTER is a substring of a test title
   --stamp-version       record HEAD in this file and amend that commit --
@@ -942,40 +944,60 @@ def _git(*a: str) -> subprocess.CompletedProcess[str]:
                           capture_output=True, text=True, timeout=5)
 
 
-def describe() -> str:
-    """git's describe in a checkout of THIS tool's repo, else the stamp."""
+@dataclass(frozen=True)
+class Release:
+    """Where these bytes stand to their release, as this tool's own git says."""
+    base: str        # the release commit: the last one that changed SCRIPT_VERSION's number
+    head: str
+    count: int       # commits in base..HEAD
+
+
+def release_in_git() -> Release | None:
+    """The release commit and the count past it -- only in a checkout of THIS
+    tool's own repository (its top level is this file's directory): in a
+    shared container (/LINKS/src) or a repo holding promoted copies, every
+    sibling's commit would be counted as this tool's. The base is the last
+    commit that changed the number itself (`-S`, the quoted value), never a
+    tag -- `my-rollout release` does not tag -- and never a commit that only
+    re-spells the line."""
     try:
-        r = _git("describe", "--tags", "--long")
-        if r.returncode == 0 and r.stdout.strip():
-            # describe answers about where the file SITS: a copy in a foreign
-            # repo gets that repo's tags -- the stamped commit proves the repo
-            if SCRIPT_COMMIT and _git("cat-file", "-e", f"{SCRIPT_COMMIT}^{{commit}}").returncode != 0:
-                return SCRIPT_RELEASE
-            return r.stdout.strip()
+        top = _git("rev-parse", "--show-toplevel").stdout.strip()
+        here = os.path.dirname(os.path.realpath(__file__))
+        if not top or os.path.realpath(top) != here:
+            return None
+        rel = os.path.basename(os.path.realpath(__file__))
+        base = _git("log", "-n", "1", "--format=%h", "-S", f'"{SCRIPT_VERSION}"', "--", rel).stdout.strip()
+        head = _git("rev-parse", "--short", "HEAD").stdout.strip()
+        count = _git("rev-list", "--count", f"{base}..HEAD").stdout.strip()
     except (OSError, subprocess.SubprocessError):
-        pass
-    return SCRIPT_RELEASE if SCRIPT_COMMIT else ""
+        return None
+    if not base or not head or not count.isdigit():
+        return None
+    return Release(base, head, int(count))
 
 
 def version_string() -> str:
+    """The version line: SCRIPT_VERSION, how these bytes stand to that
+    release, the raw values that reading rests on, and the build id.
+      v0.2 (ce0c64a: the v0.2 release commit, build ...)
+      v0.2+3 (ce0c64a..a1b2c3d: 3 commit(s) past the v0.2 release, unreleased, build ...)
+      v0.2 (commit 9f86d08, build ...)        no git of its own: the stamp"""
     build = build_id()
-    desc = describe()
-    head, _s, sha = desc.rpartition("-g")
-    tag, _s2, count = head.rpartition("-")
-    if sha and tag and count.isdigit():
-        n = int(count)
-        if n == 0:
-            return f"{NAME} {__version__} ({desc}: the {tag} tag, build {build})"
-        return f"{NAME} {__version__}+{n} ({desc}: {n} commit(s) past {tag}, unreleased, build {build})"
+    r = release_in_git()
+    if r and r.count == 0:
+        return f"{NAME} {SCRIPT_VERSION} ({r.base}: the {SCRIPT_VERSION} release commit, build {build})"
+    if r:
+        return (f"{NAME} {SCRIPT_VERSION}+{r.count} ({r.base}..{r.head}: {r.count} commit(s) past the "
+                f"{SCRIPT_VERSION} release, unreleased, build {build})")
     if SCRIPT_COMMIT:
-        return f"{NAME} {__version__} (commit {SCRIPT_COMMIT}, no release tag, build {build})"
-    return f"{NAME} {__version__} (build {build}, unstamped)"
+        return f"{NAME} {SCRIPT_VERSION} (commit {SCRIPT_COMMIT}, build {build})"
+    return f"{NAME} {SCRIPT_VERSION} (build {build}, unstamped)"
 
 
 def stamp_version() -> int:
-    """Record HEAD and git's describe in this file, then AMEND that commit.
-    After committing, BEFORE pushing; tag afterwards. The stamped sha lags
-    HEAD by one: a commit cannot contain its own sha."""
+    """Record HEAD in this file, then AMEND that commit. After committing,
+    BEFORE pushing. The stamped sha lags HEAD by one: a commit cannot contain
+    its own sha."""
     import re
     path = os.path.realpath(__file__)
     rel = os.path.basename(path)
@@ -995,13 +1017,11 @@ def stamp_version() -> int:
         err("00024", f"something is staged -- the amend would fold it in: {' '.join(staged)}")
     if _git("diff", "--quiet", "--", rel).returncode != 0:
         err("00025", f"{rel} has uncommitted edits -- commit them first")
-    desc = _git("describe", "--tags", "--long").stdout.strip()
     with open(path) as f:
         src = f.read()
-    new, n1 = re.subn(r'^SCRIPT_COMMIT = .*$', f'SCRIPT_COMMIT = "{sha}"', src, count=1, flags=re.M)
-    new, n2 = re.subn(r'^SCRIPT_RELEASE = .*$', f'SCRIPT_RELEASE = "{desc}"', new, count=1, flags=re.M)
-    if n1 != 1 or n2 != 1:
-        err("00026", "the SCRIPT_COMMIT / SCRIPT_RELEASE lines are not where they should be")
+    new, n = re.subn(r'^SCRIPT_COMMIT: Final = .*$', f'SCRIPT_COMMIT: Final = "{sha}"', src, count=1, flags=re.M)
+    if n != 1:
+        err("00026", "the SCRIPT_COMMIT line is not where it should be")
     if new == src:
         sys.stdout.write(f" >>> already stamped with {sha}\n")
         return 0
@@ -1013,8 +1033,7 @@ def stamp_version() -> int:
     if _git("add", "--", rel).returncode != 0 or _git("commit", "--amend", "--no-edit", "--", rel).returncode != 0:
         err("00027", "git add / commit --amend failed")
     head = _git("rev-parse", "--short", "HEAD").stdout.strip()
-    sys.stdout.write(f" >>> stamped SCRIPT_COMMIT={sha} SCRIPT_RELEASE={desc or '<no tag yet>'} "
-                     f"-- HEAD is now {head} (lags by one: unavoidable)\n")
+    sys.stdout.write(f" >>> stamped SCRIPT_COMMIT={sha} -- HEAD is now {head} (lags by one: unavoidable)\n")
     return 0
 
 
@@ -1551,6 +1570,83 @@ def t_version(t: T) -> None:
     t.ok(p.stdout == so, "run through a symlink: the same string")
 
 
+def t_version_counts_from_the_release(t: T) -> None:
+    """2026-12-09, sh/my-appleRAID: after `my-rollout release` (v8.3, not
+    tagged) and one commit, --version read 'v8.3+27 (v8.2-27-g6f0cfe9: 27
+    commit(s) past v8.2, unreleased ...)' -- the number from the release, the
+    count from the last tag. Here: a tag on the older release, an untagged
+    release, one commit, then one that only re-spells the version line (as
+    `__version__` became SCRIPT_VERSION); a copy with no git; a copy in a
+    shared repo, as in /LINKS/src or /LINKS/global/bin."""
+    with open(os.path.realpath(__file__)) as f:
+        src = f.read()
+    e = {**os.environ, "HOME": t.root, "GIT_CONFIG_GLOBAL": os.devnull, "GIT_AUTHOR_NAME": "t",
+         "GIT_AUTHOR_EMAIL": "t@example.invalid", "GIT_COMMITTER_NAME": "t",
+         "GIT_COMMITTER_EMAIL": "t@example.invalid"}
+
+    def git(repo: str, *a: str) -> str:
+        return subprocess.run(["git", "-C", repo, *a], capture_output=True, text=True, env=e,
+                              check=True).stdout.strip()
+
+    def put(path: str, line: str, commit: str) -> None:
+        text = re.sub(r'^SCRIPT_VERSION: Final = .*$', line, src, count=1, flags=re.M)
+        with open(path, "w") as f:
+            f.write(re.sub(r'^SCRIPT_COMMIT: Final = .*$', f'SCRIPT_COMMIT: Final = "{commit}"', text,
+                           count=1, flags=re.M))
+
+    def version(path: str) -> str:
+        p = subprocess.run([sys.executable, path, "--version"], capture_output=True, text=True, env=e)
+        return p.stdout.strip()
+
+    r = t.path("repo")
+    tool = os.path.join(r, NAME)
+    os.mkdir(r)
+    git(r, "init", "-q")
+    put(tool, 'SCRIPT_VERSION: Final = "v98.2"', "")
+    git(r, "add", NAME)
+    git(r, "commit", "-q", "-m", "release v98.2")
+    git(r, "tag", "v98.2")
+    with open(os.path.join(r, "README"), "w") as f:
+        f.write("work\n")
+    git(r, "add", "README")
+    git(r, "commit", "-q", "-m", "work past v98.2")
+    built_on = git(r, "rev-parse", "--short", "HEAD")
+    put(tool, 'SCRIPT_VERSION: Final = "v98.3"', built_on)
+    git(r, "commit", "-q", "-a", "-m", "release v98.3, untagged")
+    rel = git(r, "rev-parse", "--short", "HEAD")
+    v = version(tool)
+    t.ok(v.startswith(f"{NAME} v98.3 ({rel}: the v98.3 release commit, build "), f"at the untagged release: {v}")
+    with open(os.path.join(r, "README"), "a") as f:
+        f.write("test\n")
+    git(r, "commit", "-q", "-a", "-m", "one commit")
+    head = git(r, "rev-parse", "--short", "HEAD")
+    v = version(tool)
+    t.ok(v.startswith(f"{NAME} v98.3+1 ({rel}..{head}: 1 commit(s) past the v98.3 release, unreleased, build ")
+         and "v98.2" not in v, f"one commit past it, counted from the release, not the v98.2 tag: {v}")
+    put(tool, 'SCRIPT_VERSION: Final = "v98.3"   # the release', built_on)
+    git(r, "commit", "-q", "-a", "-m", "the version line re-spelt, the number kept")
+    head = git(r, "rev-parse", "--short", "HEAD")
+    v = version(tool)
+    t.ok(v.startswith(f"{NAME} v98.3+2 ({rel}..{head}: "), f"a line re-spelt is no release: {v}")
+
+    nogit = t.path("nogit")
+    os.mkdir(nogit)
+    put(os.path.join(nogit, NAME), 'SCRIPT_VERSION: Final = "v98.3"', built_on)
+    v = version(os.path.join(nogit, NAME))
+    t.ok(v.startswith(f"{NAME} v98.3 (commit {built_on}, build "), f"a copy with no git shows its stamp: {v}")
+
+    shared = t.path("shared")
+    os.makedirs(os.path.join(shared, "bin"))
+    git(shared, "init", "-q")
+    put(os.path.join(shared, "bin", NAME), 'SCRIPT_VERSION: Final = "v98.3"', built_on)
+    git(shared, "add", ".")
+    git(shared, "commit", "-q", "-m", "promote")
+    git(shared, "tag", "v99.9")
+    v = version(os.path.join(shared, "bin", NAME))
+    t.ok(v.startswith(f"{NAME} v98.3 (commit {built_on}, build "),
+         f"a copy in a shared repo counts none of its commits -- the stamp: {v}")
+
+
 def t_coreaudio_reads(t: T) -> None:
     if sys.platform != "darwin":
         t.ok(True, "not macOS: skipped")
@@ -1590,6 +1686,7 @@ TESTS: list[tuple[str, Callable[[T], None]]] = [
     ("signals: Ctrl-C exits 130 in one line, SIGTERM stops cleanly", t_sigint),
     ("errors: a bug is one line, exit 70, trace in a file", t_internal_error),
     ("version: names the build, same through a symlink", t_version),
+    ("version: counted from the release commit, never the last tag", t_version_counts_from_the_release),
     ("coreaudio: the real device list reads (read-only)", t_coreaudio_reads),
     ("guard: every test function is listed", t_guard),
 ]

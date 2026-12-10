@@ -25,7 +25,7 @@ Python 3, standard library only -- CoreAudio is called through `ctypes`.
     --create-config [FILE]   the default config, to stdout or a new FILE
     --config FILE            use FILE
     --run-tests [FILTER]     the self-test
-    --version                version, git describe, build id
+    --version                version, commits past its release commit, build id
     -Q / -V / -D [PATH]      quiet / verbose / debug
 
 Status, for example:
