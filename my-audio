@@ -30,8 +30,7 @@ from typing import Callable, Final, NoReturn, Sequence, cast
 # SCRIPT_VERSION names the release these bytes are BASED on -- only a release
 # commit sets it (`my-rollout release my-audio`, which does not tag).
 # SCRIPT_COMMIT is the commit that release built on, written by the release
-# (and by --stamp-version), so a copy with no git beside it can still say what
-# it is.
+# alone, so a copy with no git beside it can still say what it is.
 SCRIPT_VERSION: Final = "v0.2"
 SCRIPT_COMMIT: Final = "c567f40"
 __copyleft__ = "Copyleft (ↄ) 2026 Tormen <tormen@mail.ch>"
@@ -79,7 +78,6 @@ USAGE = f"""\
 usage: {NAME} [-Q] [-V] [-D [PATH]] [--config FILE] [<VERB>]
        {NAME} [--config FILE] --cpu-budget MY_LOAD watch
        {NAME} [-h] [--version] [--create-config [FILE]] [--run-tests [FILTER]]
-              [--stamp-version]
 
 Sets the macOS default audio output by rules -- "when this device is present,
 play through that one" -- each time the set of audio devices changes, and
@@ -126,8 +124,6 @@ them).
                         stamped in the file) and the build id (a hash of
                         this file)
   --run-tests [FILTER]  the self-test; FILTER is a substring of a test title
-  --stamp-version       record HEAD in this file and amend that commit --
-                        after committing, before pushing
 
 {SITE_CONF_PATH}, when there, is read before the config: its
 CONFIG_SEARCH_DIR is searched first (none without the file), its
@@ -1054,49 +1050,6 @@ def version_string() -> str:
     return f"{NAME} {SCRIPT_VERSION} (build {build}, unstamped)"
 
 
-def stamp_version() -> int:
-    """Record HEAD in this file, then AMEND that commit. After committing,
-    BEFORE pushing. The stamped sha lags HEAD by one: a commit cannot contain
-    its own sha."""
-    import re
-    path = os.path.realpath(__file__)
-    rel = os.path.basename(path)
-    if _git("rev-parse", "--git-dir").returncode != 0:
-        err("00020", "not a git checkout -- nothing to stamp")
-    sha = _git("rev-parse", "--short", "HEAD").stdout.strip()
-    if not sha:
-        err("00021", "no commit to stamp from")
-    if (_git("rev-parse", "--abbrev-ref", "@{upstream}").returncode == 0
-            and _git("merge-base", "--is-ancestor", "HEAD", "@{upstream}").returncode == 0):
-        err("00022", "HEAD is already pushed -- amending it would rewrite published history; "
-                     "commit, stamp, THEN push")
-    if not _git("show", "--name-only", "--format=", "HEAD", "--", rel).stdout.strip():
-        err("00023", f"HEAD does not touch {rel} -- it is not this file's commit")
-    staged = _git("diff", "--cached", "--name-only").stdout.split()
-    if staged:
-        err("00024", f"something is staged -- the amend would fold it in: {' '.join(staged)}")
-    if _git("diff", "--quiet", "--", rel).returncode != 0:
-        err("00025", f"{rel} has uncommitted edits -- commit them first")
-    with open(path) as f:
-        src = f.read()
-    new, n = re.subn(r'^SCRIPT_COMMIT: Final = .*$', f'SCRIPT_COMMIT: Final = "{sha}"', src, count=1, flags=re.M)
-    if n != 1:
-        err("00026", "the SCRIPT_COMMIT line is not where it should be")
-    if new == src:
-        sys.stdout.write(f" >>> already stamped with {sha}\n")
-        return 0
-    tmp = f"{path}.stamp.{os.getpid()}"
-    with open(tmp, "w") as f:
-        f.write(new)
-    os.chmod(tmp, os.stat(path).st_mode & 0o7777)
-    os.replace(tmp, path)
-    if _git("add", "--", rel).returncode != 0 or _git("commit", "--amend", "--no-edit", "--", rel).returncode != 0:
-        err("00027", "git add / commit --amend failed")
-    head = _git("rev-parse", "--short", "HEAD").stdout.strip()
-    sys.stdout.write(f" >>> stamped SCRIPT_COMMIT={sha} -- HEAD is now {head} (lags by one: unavoidable)\n")
-    return 0
-
-
 # --------------------------------------------------------------------------
 # Command line
 
@@ -1161,8 +1114,6 @@ def _main(args: list[str]) -> int:
             return 0
         elif a == "--run-tests":
             return run_tests(args[i + 1] if i + 1 < len(args) else "")
-        elif a == "--stamp-version":
-            return stamp_version()
         elif a == "--create-config" or a.startswith("--create-config="):
             target, i = _optarg(args, i, "--create-config")
             return create_config(target)
