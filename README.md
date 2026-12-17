@@ -97,7 +97,10 @@ written out keeps its value.
 `install` writes `~/Library/LaunchAgents/<LAUNCHD_LABEL>.plist` -- loaded in
 the GUI session only (`LimitLoadToSessionType Aqua`), kept alive, output to
 `LOG_FILE` -- and runs it with the Python that ran `install`, so launchd's
-short `PATH` cannot pick another one.
+short `PATH` cannot pick another one. It says `already installed` only when
+launchd loaded the label from that very plist (`launchctl print`'s `path`,
+named in the line); a label loaded from another plist -- another home's --
+is unloaded and replaced by its own, and the line names where it came from.
 
 When `install` finds `my-load` on its `PATH`, the agent runs
 `my-audio --cpu-budget <that my-load> watch`: at each start it asks

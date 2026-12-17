@@ -825,20 +825,27 @@ def launchctl() -> str:
     return os.environ.get("MY_AUDIO_LAUNCHCTL", "") or "/bin/launchctl"
 
 
-def agent_state(label: str) -> tuple[bool, str]:
-    """(loaded, what to say about it) from `launchctl print`."""
+@dataclass(frozen=True)
+class Agent:
+    """The label in this GUI session, as `launchctl print` shows it."""
+    loaded: bool
+    text: str       # what to say about it
+    plist: str      # the plist launchd loaded it from ('path ='); "" when not loaded or not shown
+
+
+def agent_state(label: str) -> Agent:
     p = subprocess.run([launchctl(), "print", f"gui/{os.getuid()}/{label}"], capture_output=True, text=True)
     if p.returncode != 0:
-        return False, f"not loaded ({label}; `{NAME} install`)"
+        return Agent(False, f"not loaded ({label}; `{NAME} install`)", "")
     info: dict[str, str] = {}
     for ln in p.stdout.splitlines():
         k, sep, v = ln.strip().partition(" = ")
-        if sep and k in ("state", "pid", "last exit code") and k not in info:
+        if sep and k in ("state", "pid", "last exit code", "path") and k not in info:
             info[k] = v.strip()
     if info.get("state") == "running":
-        return True, f"running [pid {info.get('pid', '?')}] ({label})"
-    return True, (f"loaded, {info.get('state', 'not running')} "
-                  f"[last exit {info.get('last exit code', '?')}] ({label})")
+        return Agent(True, f"running [pid {info.get('pid', '?')}] ({label})", info.get("path", ""))
+    return Agent(True, (f"loaded, {info.get('state', 'not running')} "
+                        f"[last exit {info.get('last exit code', '?')}] ({label})"), info.get("path", ""))
 
 
 def status(a: Audio, cfg: Config, out: Out) -> int:
@@ -859,7 +866,7 @@ def status(a: Audio, cfg: Config, out: Out) -> int:
                    f"the rules want '{dec.target}' -- {dec.why()}")
         out.msg(f" >>> output: {cur.name}  ({why})")
         out.msg(f"    > {volume_text(a, cur)}")
-    out.msg(f"    > agent: {agent_state(cfg.label)[1]}")
+    out.msg(f"    > agent: {agent_state(cfg.label).text}")
     out.det(f"    > devices ({len(devices)}; * = the output; config {cfg.path}):")
     for d in devices:
         mark = "*" if cur is not None and d.id == cur.id else " "
@@ -909,10 +916,10 @@ def wait_unloaded(label: str) -> float:
     a `bootstrap` of the label meanwhile fails ('Bootstrap failed: 5:
     Input/output error', horse 2026-12-17)."""
     start = time.monotonic()
-    while agent_state(label)[0]:
+    while agent_state(label).loaded:
         if time.monotonic() - start > BOOTOUT_WAIT:
             err("00042", f"{label} is still loaded {BOOTOUT_WAIT:.0f}s after launchctl bootout -- "
-                         f"{agent_state(label)[1]}")
+                         f"{agent_state(label).text}")
         time.sleep(0.1)
     return time.monotonic() - start
 
@@ -946,10 +953,13 @@ def install(cfg: Config, out: Out) -> int:
             old = f.read()
     except OSError:
         old = b""
-    loaded, state = agent_state(cfg.label)
-    if same_plist(data, old) and loaded:
-        out.msg(f" >>> already installed: {state}")
-        out.det(f"    > plist {path} is the one `install` writes now")
+    agent = agent_state(cfg.label)
+    loaded = agent.loaded
+    # the label alone says nothing: another home's plist may carry it (macado, 2026-12-17)
+    ours = loaded and os.path.realpath(agent.plist) == os.path.realpath(path)
+    if same_plist(data, old) and ours:
+        out.msg(f" >>> already installed: {agent.text}; plist {agent.plist}")
+        out.det("    > it is the plist `install` writes now")
         return 0
     os.makedirs(os.path.dirname(path), exist_ok=True)
     tmp = f"{path}.tmp.{os.getpid()}"
@@ -966,22 +976,24 @@ def install(cfg: Config, out: Out) -> int:
     p = run(out, launchctl(), "bootstrap", target, path)
     if p.returncode != 0:
         err("00018", f"launchctl bootstrap {target} {path} failed [rc {p.returncode}]: "
-                     f"{' '.join(p.stderr.split())} -- launchctl print says: {agent_state(cfg.label)[1]}")
-    why = ("new" if not old else "the plist differed" if not same_plist(data, old)
-           else "loaded again: the plist was right, the agent was not loaded")
-    out.msg(f" >>> installed {cfg.label}  ({why}; "
+                     f"{' '.join(p.stderr.split())} -- launchctl print says: {agent_state(cfg.label).text}")
+    why = (["new"] if not old else ["the plist differed"] if not same_plist(data, old)
+           else [] if loaded else ["loaded again: the plist was right, the agent was not loaded"])
+    if loaded and not ours:
+        why.append(f"replaced: launchd loaded it from {agent.plist or 'a plist launchctl print does not name'}")
+    out.msg(f" >>> installed {cfg.label}  ({'; '.join(why)}; "
             f"plist {path}, log {cfg.log_file})")
     out.det(f"    > runs: {' '.join(args)}")
     out.msg(f"    > CPU budget: {my_load} run --cores 0 --priority 9" if my_load else
             "    > CPU budget: none -- no my-load on this PATH")
-    out.msg(f"    > agent: {agent_state(cfg.label)[1]}")
+    out.msg(f"    > agent: {agent_state(cfg.label).text}")
     return 0
 
 
 def uninstall(cfg: Config, out: Out, go: bool) -> int:
     PHASE[0] = "removing the LaunchAgent"
     path = plist_path(cfg.label)
-    loaded, _state = agent_state(cfg.label)
+    loaded = agent_state(cfg.label).loaded
     there = os.path.exists(path)
     if not loaded and not there:
         out.msg(f" >>> not installed: no {cfg.label} loaded, no {path} -- nothing to remove")
@@ -1272,8 +1284,10 @@ class T:
         return first, p.returncode, so, se
 
     def stub(self) -> str:
-        """A launchctl that logs its arguments and keeps 'loaded' in a file.
-        As launchd does, it refuses to bootstrap a label still loaded. With a
+        """A launchctl that logs its arguments and keeps 'loaded' in a file,
+        holding the plist it was bootstrapped from, which `print` names as
+        launchd does ('path = ...'). As launchd does, it refuses to bootstrap
+        a label still loaded. With a
         number N in the file 'linger', bootout returns at once and the agent
         stays listed for N more `print`s -- launchd tearing a running job down."""
         p = self.path("launchctl")
@@ -1285,10 +1299,11 @@ class T:
                         '  print)     if [ -e "$G" ]; then n=$(cat "$G")\n'
                         '               if [ "$n" -le 0 ]; then rm -f "$L" "$G"; else echo $((n - 1)) > "$G"; fi\n'
                         '             fi\n'
-                        '             [ -e "$L" ] || exit 113; printf "\\tstate = running\\n\\tpid = 42\\n" ;;\n'
+                        '             [ -e "$L" ] || exit 113\n'
+                        '             printf "\\tpath = %s\\n\\tstate = running\\n\\tpid = 42\\n" "$(cat "$L")" ;;\n'
                         '  bootstrap) if [ -e "$L" ]; then echo "Bootstrap failed: 5: Input/output error" >&2\n'
                         '               echo "Try re-running the command as root for richer errors." >&2; exit 5; fi\n'
-                        '             : > "$L" ;;\n'
+                        '             echo "$3" > "$L" ;;\n'
                         '  bootout)   if [ -e "$N" ]; then cp "$N" "$G"; else rm -f "$L"; fi ;;\n'
                         'esac\n')
             os.chmod(p, 0o755)
@@ -1612,6 +1627,35 @@ def t_install_waits_for_bootout(t: T) -> None:
          f"bootstrap only once print no longer finds it: {' '.join(calls[last:])}")
 
 
+def t_install_replaces_another_plist(t: T) -> None:
+    """macado, 2026-12-17, step f30223: as us, `install` with HOME=/Users/me bootstrapped
+    /Users/me/Library/LaunchAgents/eu.no-panic.my-audio_watch.plist into gui/1001; then as us with
+    HOME=/Users/us it said 'already installed: running [pid 35999]' -- the label alone was trusted."""
+    t.conf(RULES)
+    own = t.path("Library/LaunchAgents/test.my-audio.plist")
+    rc, _so, se = t.cli("install")
+    t.ok(rc == 0, f"installed in its own home [rc {rc}] {se.strip()}")
+    os.remove(t.path("loaded"))                         # unloaded, its plist stays
+    os.makedirs(t.path("me"))
+    rc, _so, se = t.cli("install", env={"HOME": t.path("me")})
+    other = t.path("me/Library/LaunchAgents/test.my-audio.plist")
+    t.ok(rc == 0, f"... then loaded from another home's plist [rc {rc}] {se.strip()}")
+
+    def calls() -> list[str]:
+        with open(t.path("launchctl.log")) as f:
+            return [ln for ln in f.read().splitlines() if not ln.startswith("print ")]
+    before = len(calls())
+    rc, so, se = t.cli("install")
+    t.ok(rc == 0 and "already installed" not in so and f"launchd loaded it from {other}" in so,
+         f"the label loaded from another plist: said, not 'already installed' [rc {rc}] {so.strip()[:160]}")
+    gui = f"gui/{os.getuid()}"
+    t.ok(calls()[before:] == [f"bootout {gui}/test.my-audio", f"bootstrap {gui} {own}"],
+         f"... and replaced by its own: {calls()[before:]}")
+    rc, so, _se = t.cli("install")
+    t.ok(rc == 0 and "already installed" in so and f"plist {own}" in so,
+         f"then 'already installed', naming the plist launchd loaded [rc {rc}] {so.strip()[:120]}")
+
+
 def t_cpu_budget(t: T) -> None:
     """The agent inside my-load's CPU budget. The failing budget is ada's, 2026-12-17:
     `my-load budget` -> 'ERROR 048: run: /var/lib/mine/my-load/run is not the
@@ -1840,6 +1884,8 @@ TESTS: list[tuple[str, Callable[[T], None]]] = [
     ("verbs: dashed and unknown forms answered", t_verbs),
     ("install: plist with the installing Python, idempotent", t_install),
     ("install: over a running agent, bootstrap waits until bootout is through", t_install_waits_for_bootout),
+    ("install: the label loaded from another plist is replaced, never 'already installed'",
+     t_install_replaces_another_plist),
     ("install: the agent inside my-load's CPU budget; a failing budget starts it at once", t_cpu_budget),
     ("uninstall: shows without go, does with go", t_uninstall_guard),
     ("signals: Ctrl-C exits 130 in one line, SIGTERM stops cleanly", t_sigint),
