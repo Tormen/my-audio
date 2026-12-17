@@ -857,7 +857,8 @@ def install(cfg: Config, out: Out) -> int:
         err("00016", f"the log directory '{log_dir}' (LOG_FILE) is missing or not writable for "
                      f"{os.environ.get('USER', os.getuid())} -- create it, or set LOG_FILE")
     tool = os.path.abspath(sys.argv[0])
-    args = [sys.executable, tool, "watch"] + (["--config", os.path.abspath(cfg.path)] if cfg.explicit else [])
+    # options before the verb: every word after it is the verb's argument
+    args = [sys.executable, tool] + (["--config", os.path.abspath(cfg.path)] if cfg.explicit else []) + ["watch"]
     data = with_installer(plistlib.dumps({
         "Label": cfg.label,
         "ProgramArguments": args,
@@ -1211,6 +1212,22 @@ class T:
                            text=True, env=e, stdin=subprocess.DEVNULL, timeout=60)
         return p.returncode, p.stdout, p.stderr
 
+    def launch(self, argv: list[str], env: dict[str, str] | None = None) -> tuple[str, int, str, str]:
+        """Start argv as launchd starts the plist's job -- no $MY_AUDIO_CONFIG,
+        the fake audio -- and stop it with SIGTERM once it printed its first
+        line: (that line, rc, the rest of stdout, stderr)."""
+        e = {k: v for k, v in os.environ.items() if k != "MY_AUDIO_CONFIG"}
+        e.update({"HOME": self.root, "MY_AUDIO_FAKE": self.path("audio.json"),
+                  "MY_AUDIO_LAUNCHCTL": self.stub(), "MY_AUDIO_SITE_CONF": self.path("site.conf"), **(env or {})})
+        p = subprocess.Popen(argv, stdout=subprocess.PIPE, stderr=subprocess.PIPE, stdin=subprocess.DEVNULL,
+                             env=e, text=True)
+        assert p.stdout is not None
+        first = p.stdout.readline()
+        if p.poll() is None:
+            p.send_signal(signal.SIGTERM)
+        so, se = p.communicate(timeout=20)
+        return first, p.returncode, so, se
+
     def stub(self) -> str:
         """A launchctl that logs its arguments and keeps 'loaded' in a file."""
         p = self.path("launchctl")
@@ -1492,8 +1509,12 @@ def t_install(t: T) -> None:
     with open(plist, "rb") as f:
         d = cast("dict[str, object]", plistlib.load(f))
     args = cast("list[str]", d.get("ProgramArguments", []))
-    t.ok(args[:1] == [sys.executable] and args[-3:-1] == ["watch", "--config"]
+    t.ok(args[:1] == [sys.executable] and args[-3:] == ["--config", t.path("my-audio.conf"), "watch"]
          and d.get("LimitLoadToSessionType") == "Aqua", "the plist runs `watch` with the Python of `install`")
+    t.fake([SPEAKERS, MULTI], 1)
+    first, rc, _so, se = t.launch(args)
+    t.ok("watching" in first and f"config {t.path('my-audio.conf')}" in first and rc == 0,
+         f"the plist's job runs as launchd starts it, with its config [rc {rc}] {(first + se).strip()[:90]}")
     rc, so, _se = t.cli("install")
     t.ok(rc == 0 and "already installed" in so, "a second install changes nothing")
     with open(plist, "rb") as f:
