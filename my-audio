@@ -18,6 +18,7 @@ import os
 import plistlib
 import pwd
 import re
+import shutil
 import signal
 import subprocess
 import sys
@@ -68,8 +69,15 @@ def error_line(code: str, msg: str) -> None:
     sys.stderr.flush()
 
 
+def warning(msg: str) -> None:
+    """`WARNING: <msg>` on stderr: something went wrong, the run goes on."""
+    sys.stderr.write(f"WARNING: {msg}\n")
+    sys.stderr.flush()
+
+
 USAGE = f"""\
 usage: {NAME} [-Q] [-V] [-D [PATH]] [--config FILE] [<VERB>]
+       {NAME} [--config FILE] --cpu-budget MY_LOAD watch
        {NAME} [-h] [--version] [--create-config [FILE]] [--run-tests [FILTER]]
               [--stamp-version]
 
@@ -87,9 +95,11 @@ them).
                         RECHECK_INTERVAL seconds besides
   install               write the LaunchAgent (LAUNCHD_LABEL) for this user's
                         GUI session and load it; it runs `watch`, logging to
-                        LOG_FILE, with the Python that ran `install`. Its plist
-                        says so ("<!-- installed by my-audio install ...");
-                        one without that line is written again
+                        LOG_FILE, with the Python that ran `install`, inside
+                        my-load's CPU budget (--cpu-budget) when `install`
+                        finds my-load on its PATH. Its plist says so
+                        ("<!-- installed by my-audio install ..."); one
+                        without that line is written again
   uninstall             what removing the LaunchAgent would do; `uninstall go`
                         unloads it and removes its plist
 
@@ -101,6 +111,11 @@ them).
                         <CONFIG_SEARCH_DIR>/{NAME}.conf,
                         <CONFIG_SEARCH_DIR>/{NAME}, ~/.{NAME}.conf,
                         /etc/{NAME}.conf, /usr/local/etc/{NAME}.conf
+  --cpu-budget MY_LOAD  `watch` only: become `MY_LOAD run --cores 0
+                        --priority 9 "{NAME} watch" -- <this command>`, so
+                        my-load counts the loop in its CPU budget; when
+                        `MY_LOAD budget` fails, one WARNING and `watch`
+                        starts at once
   --create-config [FILE]
                         the default config, to stdout or to a new FILE (an
                         existing one is never overwritten)
@@ -764,6 +779,44 @@ def watch(a: Audio, cfg: Config, out: Out) -> int:
         return 0
 
 
+CPU_BUDGET_OPTION = "--cpu-budget"
+
+
+def enter_cpu_budget(my_load: str, args: list[str], out: Out) -> None:
+    """`--cpu-budget MY_LOAD watch`: become `MY_LOAD run --cores 0 --priority 9
+    "my-audio watch" -- <python> <this tool> <args without --cpu-budget>`, so
+    my-load counts the loop in its CPU budget -- once `MY_LOAD budget`
+    answers. When it does not, one WARNING and back to watch at once: the
+    agent is kept alive, so a my-load that fails would stop audio switching
+    and start it again every few seconds."""
+    PHASE[0] = "asking my-load for its CPU budget"
+    ask = f"`{my_load} budget`"
+    try:
+        p = subprocess.run([my_load, "budget"], capture_output=True, text=True, stdin=subprocess.DEVNULL,
+                           timeout=30)
+        last = (p.stderr.strip() or p.stdout.strip()).splitlines()[-1:]
+        why = "" if p.returncode == 0 else f"{ask} rc {p.returncode}: {' '.join(last) or '(no output)'}"
+    except subprocess.TimeoutExpired:
+        why = f"{ask} did not answer in 30 s"
+    except OSError as e:
+        why = f"{ask}: {e.strerror or e}"
+    if why:
+        warning(f"watch {CPU_BUDGET_OPTION}: started at once, outside my-load's CPU budget -- {why}")
+        return
+    again: list[str] = []
+    skip = False
+    for a in args:
+        if not skip and a != CPU_BUDGET_OPTION and not a.startswith(CPU_BUDGET_OPTION + "="):
+            again.append(a)
+        skip = a == CPU_BUDGET_OPTION
+    argv = [my_load, "run", "--cores", "0", "--priority", "9", f"{NAME} watch", "--",
+            sys.executable, os.path.abspath(sys.argv[0]), *again]
+    out.det(" >>> " + " ".join(argv))
+    sys.stdout.flush()
+    sys.stderr.flush()
+    os.execv(my_load, argv)
+
+
 def volume_text(a: Audio, dev: Device) -> str:
     v = a.volume(dev.id)
     m = a.muted(dev.id)
@@ -857,8 +910,12 @@ def install(cfg: Config, out: Out) -> int:
         err("00016", f"the log directory '{log_dir}' (LOG_FILE) is missing or not writable for "
                      f"{os.environ.get('USER', os.getuid())} -- create it, or set LOG_FILE")
     tool = os.path.abspath(sys.argv[0])
+    # my-load as this run finds it, like the Python: launchd's PATH has neither
+    my_load = shutil.which("my-load")
+    my_load = os.path.abspath(my_load) if my_load else ""
     # options before the verb: every word after it is the verb's argument
-    args = [sys.executable, tool] + (["--config", os.path.abspath(cfg.path)] if cfg.explicit else []) + ["watch"]
+    args = ([sys.executable, tool] + (["--config", os.path.abspath(cfg.path)] if cfg.explicit else [])
+            + ([CPU_BUDGET_OPTION, my_load] if my_load else []) + ["watch"])
     data = with_installer(plistlib.dumps({
         "Label": cfg.label,
         "ProgramArguments": args,
@@ -898,6 +955,8 @@ def install(cfg: Config, out: Out) -> int:
     out.msg(f" >>> installed {cfg.label}  ({why}; "
             f"plist {path}, log {cfg.log_file})")
     out.det(f"    > runs: {' '.join(args)}")
+    out.msg(f"    > CPU budget: {my_load} run --cores 0 --priority 9" if my_load else
+            "    > CPU budget: none -- no my-load on this PATH")
     out.msg(f"    > agent: {agent_state(cfg.label)[1]}")
     return 0
 
@@ -1086,6 +1145,7 @@ def _optarg(args: list[str], i: int, flag: str) -> tuple[str, int]:
 def _main(args: list[str]) -> int:
     out = Out()
     config = ""
+    my_load = ""
     verb = ""
     rest: list[str] = []
     i = 0
@@ -1110,6 +1170,10 @@ def _main(args: list[str]) -> int:
             config, i = _optarg(args, i, "--config")
             if not config:
                 err("00029", "--config needs a FILE", 2)
+        elif a == CPU_BUDGET_OPTION or a.startswith(CPU_BUDGET_OPTION + "="):
+            my_load, i = _optarg(args, i, CPU_BUDGET_OPTION)
+            if not my_load:
+                err("00040", f"{CPU_BUDGET_OPTION} needs MY_LOAD, my-load's path", 2)
         elif a == "-Q":
             out.quiet = True
         elif a == "-V":
@@ -1140,6 +1204,10 @@ def _main(args: list[str]) -> int:
     if rest and not (verb == "uninstall" and rest == ["go"]):
         err("00035", f"'{verb}' takes no argument, got '{' '.join(rest)}'"
                      + (" (only `uninstall go`)" if verb == "uninstall" else ""), 2)
+    if my_load:
+        if verb != "watch":
+            err("00041", f"{CPU_BUDGET_OPTION} is for `watch` only, the LaunchAgent's loop", 2)
+        enter_cpu_budget(my_load, args, out)
     PHASE[0] = "reading the config"
     site = read_site()
     TRACE_DIR[0] = f"{site.log_base_dir}/{user()}"
@@ -1205,9 +1273,11 @@ class T:
                       recheck=60, settle=0, label="test.my-audio", log_file=self.path("log"))
 
     def cli(self, *args: str, env: dict[str, str] | None = None) -> tuple[int, str, str]:
+        # PATH: the test's own bin (a fake my-load, when a test puts one there), never the host's my-load
         e = {**os.environ, "HOME": self.root, "MY_AUDIO_CONFIG": self.path("my-audio.conf"),
              "MY_AUDIO_FAKE": self.path("audio.json"), "MY_AUDIO_LAUNCHCTL": self.stub(),
-             "MY_AUDIO_SITE_CONF": self.path("site.conf"), **(env or {})}
+             "MY_AUDIO_SITE_CONF": self.path("site.conf"), "PATH": f"{self.path('bin')}:/usr/bin:/bin",
+             **(env or {})}
         p = subprocess.run([sys.executable, os.path.realpath(__file__), *args], capture_output=True,
                            text=True, env=e, stdin=subprocess.DEVNULL, timeout=60)
         return p.returncode, p.stdout, p.stderr
@@ -1218,7 +1288,8 @@ class T:
         line: (that line, rc, the rest of stdout, stderr)."""
         e = {k: v for k, v in os.environ.items() if k != "MY_AUDIO_CONFIG"}
         e.update({"HOME": self.root, "MY_AUDIO_FAKE": self.path("audio.json"),
-                  "MY_AUDIO_LAUNCHCTL": self.stub(), "MY_AUDIO_SITE_CONF": self.path("site.conf"), **(env or {})})
+                  "MY_AUDIO_LAUNCHCTL": self.stub(), "MY_AUDIO_SITE_CONF": self.path("site.conf"),
+                  "PATH": "/usr/bin:/bin:/usr/sbin:/sbin", **(env or {})})      # launchd's PATH
         p = subprocess.Popen(argv, stdout=subprocess.PIPE, stderr=subprocess.PIPE, stdin=subprocess.DEVNULL,
                              env=e, text=True)
         assert p.stdout is not None
@@ -1511,6 +1582,8 @@ def t_install(t: T) -> None:
     args = cast("list[str]", d.get("ProgramArguments", []))
     t.ok(args[:1] == [sys.executable] and args[-3:] == ["--config", t.path("my-audio.conf"), "watch"]
          and d.get("LimitLoadToSessionType") == "Aqua", "the plist runs `watch` with the Python of `install`")
+    t.ok(CPU_BUDGET_OPTION not in args and "CPU budget: none -- no my-load on this PATH" in so,
+         "no my-load on install's PATH: no budget, and install says so")
     t.fake([SPEAKERS, MULTI], 1)
     first, rc, _so, se = t.launch(args)
     t.ok("watching" in first and f"config {t.path('my-audio.conf')}" in first and rc == 0,
@@ -1534,6 +1607,66 @@ def t_install(t: T) -> None:
     rc, so, _se = t.cli("install")
     t.ok(rc == 0 and "loaded again: the plist was right" in so and "differed" not in so,
          f"the same plist, not loaded: says it was only loaded again -- {so.strip()[:90]}")
+
+
+def t_cpu_budget(t: T) -> None:
+    """The agent inside my-load's CPU budget. The failing budget is ada's, 2026-12-17:
+    `my-load budget` -> 'ERROR 048: run: /var/lib/mine/my-load/run is not the
+    tickets' folder --install makes ...' rc 1 -- the loop starts anyway."""
+    t.conf(RULES)
+    t.fake([SPEAKERS, MULTI], 1)
+    os.mkdir(t.path("bin"))
+    ml = t.path("bin/my-load")
+    log = t.path("my-load.log")
+    with open(ml, "w") as f:
+        f.write(f'#!/bin/sh\necho "$*" >> "{log}"\n'
+                'case $1 in\n'
+                f'  budget) [ -e "{t.root}/budget-fails" ] || {{ echo "{{}}"; exit 0; }}\n'
+                "          echo \"ERROR 048: run: /var/lib/mine/my-load/run is not the tickets' folder "
+                "--install makes (a folder, mode 1777, its lock in it) -- run \\`my-load --install\\` as root\" >&2\n"
+                '          exit 1 ;;\n'
+                '  run)    while [ "$1" != "--" ]; do shift; done; shift; exec "$@" ;;\n'
+                'esac\n')
+    os.chmod(ml, 0o755)
+
+    def logged() -> list[str]:
+        try:
+            with open(log) as f:
+                return f.read().splitlines()
+        except OSError:
+            return []
+
+    rc, so, se = t.cli("install")
+    plist = t.path("Library/LaunchAgents/test.my-audio.plist")
+    with open(plist, "rb") as f:
+        args = cast("list[str]", cast("dict[str, object]", plistlib.load(f)).get("ProgramArguments", []))
+    conf = t.path("my-audio.conf")
+    t.ok(rc == 0 and args[2:] == ["--config", conf, CPU_BUDGET_OPTION, ml, "watch"]
+         and f"CPU budget: {ml} run --cores 0 --priority 9" in so,
+         f"my-load on install's PATH: the plist runs watch {CPU_BUDGET_OPTION} <it> [rc {rc}] {args[2:]} {se.strip()}")
+    rc, so, _se = t.cli("install")
+    t.ok(rc == 0 and "already installed" in so, "a second install changes nothing")
+
+    first, rc, _so, se = t.launch(args)
+    want = f"run --cores 0 --priority 9 {NAME} watch -- {sys.executable} {args[1]} --config {conf} watch"
+    t.ok(logged() == ["budget", want], f"the budget answers: watch becomes `my-load {want[:40]}...` -- {logged()}")
+    t.ok("watching" in first and rc == 0 and "WARNING" not in se,
+         f"... and my-load starts the loop, which stops cleanly [rc {rc}] {(first + se).strip()[:90]}")
+
+    open(log, "w").close()
+    open(t.path("budget-fails"), "w").close()
+    first, rc, _so, se = t.launch(args)
+    t.ok(logged() == ["budget"] and "watching" in first and rc == 0
+         and f"WARNING: watch {CPU_BUDGET_OPTION}: started at once, outside my-load's CPU budget -- "
+             f"`{ml} budget` rc 1: ERROR 048: run: " in se,
+         f"the budget fails (ada's ERROR 048): one WARNING, the loop starts at once [rc {rc}] {se.strip()[:120]}")
+
+    first, rc, _so, se = t.launch([sys.executable, args[1], CPU_BUDGET_OPTION, t.path("nothing"), "watch"],
+                                  env={"MY_AUDIO_CONFIG": conf})
+    t.ok("watching" in first and rc == 0 and f"`{t.path('nothing')} budget`: No such file" in se,
+         f"no my-load at that path: the same WARNING, the loop starts [rc {rc}] {se.strip()[:100]}")
+    rc, _so, se = t.cli(CPU_BUDGET_OPTION, ml, "apply")
+    t.ok(rc == 2 and "ERROR 00041" in se, f"{CPU_BUDGET_OPTION} with another verb is refused [rc {rc}]")
 
 
 def t_uninstall_guard(t: T) -> None:
@@ -1703,6 +1836,7 @@ TESTS: list[tuple[str, Callable[[T], None]]] = [
     ("-Q: nothing on stdout, errors still on stderr", t_quiet),
     ("verbs: dashed and unknown forms answered", t_verbs),
     ("install: plist with the installing Python, idempotent", t_install),
+    ("install: the agent inside my-load's CPU budget; a failing budget starts it at once", t_cpu_budget),
     ("uninstall: shows without go, does with go", t_uninstall_guard),
     ("signals: Ctrl-C exits 130 in one line, SIGTERM stops cleanly", t_sigint),
     ("errors: a bug is one line, exit 70, trace in a file", t_internal_error),
@@ -1714,7 +1848,6 @@ TESTS: list[tuple[str, Callable[[T], None]]] = [
 
 
 def run_tests(filt: str) -> int:
-    import shutil
     import tempfile
     sel = [(title, fn) for title, fn in TESTS if filt in title]
     if not sel:

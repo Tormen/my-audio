@@ -24,6 +24,7 @@ Python 3, standard library only -- CoreAudio is called through `ctypes`.
 
     --create-config [FILE]   the default config, to stdout or a new FILE
     --config FILE            use FILE
+    --cpu-budget MY_LOAD     watch inside my-load's CPU budget (see Install)
     --run-tests [FILTER]     the self-test
     --version                version, commits past its release commit, build id
     -Q / -V / -D [PATH]      quiet / verbose / debug
@@ -97,6 +98,15 @@ written out keeps its value.
 the GUI session only (`LimitLoadToSessionType Aqua`), kept alive, output to
 `LOG_FILE` -- and runs it with the Python that ran `install`, so launchd's
 short `PATH` cannot pick another one.
+
+When `install` finds `my-load` on its `PATH`, the agent runs
+`my-audio --cpu-budget <that my-load> watch`: at each start it asks
+`my-load budget`, then becomes `my-load run --cores 0 --priority 9
+"my-audio watch" -- <python> my-audio watch`, so the loop counts in
+my-load's CPU budget and starts ahead of lower-priority work. When
+`my-load budget` fails, the log gets one `WARNING` and the loop starts at
+once -- a broken my-load never stops audio switching. Without my-load,
+`install` says `CPU budget: none -- no my-load on this PATH`.
 
 The plist carries one line after its DOCTYPE saying who installed it, when
 and how -- `<!-- installed by my-audio install (<user>) on <host>, <time>:
