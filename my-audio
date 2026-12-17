@@ -31,8 +31,8 @@ from typing import Callable, Final, NoReturn, Sequence, cast
 # commit sets it (`my-rollout release my-audio`, which does not tag).
 # SCRIPT_COMMIT is the commit that release built on, written by the release
 # alone, so a copy with no git beside it can still say what it is.
-SCRIPT_VERSION: Final = "v0.2"
-SCRIPT_COMMIT: Final = "c567f40"
+SCRIPT_VERSION: Final = "v0.3"
+SCRIPT_COMMIT: Final = "d6dd541"
 __copyleft__ = "Copyleft (ↄ) 2026 Tormen <tormen@mail.ch>"
 __license__ = "All rights reversed."
 
