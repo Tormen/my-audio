@@ -899,6 +899,24 @@ def plist_path(label: str) -> str:
     return os.path.expanduser(f"~/Library/LaunchAgents/{label}.plist")
 
 
+# How long `install` waits for a booted-out agent to leave launchd
+BOOTOUT_WAIT: Final = 10.0
+
+
+def wait_unloaded(label: str) -> float:
+    """Wait until `launchctl print` no longer finds label; the seconds it
+    took. `bootout` returns while launchd still tears a running job down, and
+    a `bootstrap` of the label meanwhile fails ('Bootstrap failed: 5:
+    Input/output error', horse 2026-12-17)."""
+    start = time.monotonic()
+    while agent_state(label)[0]:
+        if time.monotonic() - start > BOOTOUT_WAIT:
+            err("00042", f"{label} is still loaded {BOOTOUT_WAIT:.0f}s after launchctl bootout -- "
+                         f"{agent_state(label)[1]}")
+        time.sleep(0.1)
+    return time.monotonic() - start
+
+
 def install(cfg: Config, out: Out) -> int:
     PHASE[0] = "installing the LaunchAgent"
     log_dir = os.path.dirname(cfg.log_file)
@@ -943,9 +961,12 @@ def install(cfg: Config, out: Out) -> int:
         p = run(out, launchctl(), "bootout", f"{target}/{cfg.label}")
         if p.returncode != 0:
             err("00017", f"launchctl bootout {target}/{cfg.label} failed [rc {p.returncode}]: {p.stderr.strip()}")
+        waited = wait_unloaded(cfg.label)
+        out.det(f"    > the old agent left launchd after {waited:.1f}s")
     p = run(out, launchctl(), "bootstrap", target, path)
     if p.returncode != 0:
-        err("00018", f"launchctl bootstrap {target} {path} failed [rc {p.returncode}]: {p.stderr.strip()}")
+        err("00018", f"launchctl bootstrap {target} {path} failed [rc {p.returncode}]: "
+                     f"{' '.join(p.stderr.split())} -- launchctl print says: {agent_state(cfg.label)[1]}")
     why = ("new" if not old else "the plist differed" if not same_plist(data, old)
            else "loaded again: the plist was right, the agent was not loaded")
     out.msg(f" >>> installed {cfg.label}  ({why}; "
@@ -1251,16 +1272,24 @@ class T:
         return first, p.returncode, so, se
 
     def stub(self) -> str:
-        """A launchctl that logs its arguments and keeps 'loaded' in a file."""
+        """A launchctl that logs its arguments and keeps 'loaded' in a file.
+        As launchd does, it refuses to bootstrap a label still loaded. With a
+        number N in the file 'linger', bootout returns at once and the agent
+        stays listed for N more `print`s -- launchd tearing a running job down."""
         p = self.path("launchctl")
         if not os.path.exists(p):
             with open(p, "w") as f:
                 f.write(f'#!/bin/sh\necho "$*" >> "{self.root}/launchctl.log"\n'
-                        f'L="{self.root}/loaded"\n'
+                        f'L="{self.root}/loaded"; G="{self.root}/going"; N="{self.root}/linger"\n'
                         'case $1 in\n'
-                        '  print)     [ -e "$L" ] || exit 113; printf "\\tstate = running\\n\\tpid = 42\\n" ;;\n'
-                        '  bootstrap) : > "$L" ;;\n'
-                        '  bootout)   rm -f "$L" ;;\n'
+                        '  print)     if [ -e "$G" ]; then n=$(cat "$G")\n'
+                        '               if [ "$n" -le 0 ]; then rm -f "$L" "$G"; else echo $((n - 1)) > "$G"; fi\n'
+                        '             fi\n'
+                        '             [ -e "$L" ] || exit 113; printf "\\tstate = running\\n\\tpid = 42\\n" ;;\n'
+                        '  bootstrap) if [ -e "$L" ]; then echo "Bootstrap failed: 5: Input/output error" >&2\n'
+                        '               echo "Try re-running the command as root for richer errors." >&2; exit 5; fi\n'
+                        '             : > "$L" ;;\n'
+                        '  bootout)   if [ -e "$N" ]; then cp "$N" "$G"; else rm -f "$L"; fi ;;\n'
                         'esac\n')
             os.chmod(p, 0o755)
         return p
@@ -1560,6 +1589,29 @@ def t_install(t: T) -> None:
          f"the same plist, not loaded: says it was only loaded again -- {so.strip()[:90]}")
 
 
+def t_install_waits_for_bootout(t: T) -> None:
+    """horse, 2026-12-17, step 2026-12-17_123347_my-audio_agent-cpu-budget: install over the running
+    agent -> bootout, then at once bootstrap -> 'ERROR 00018 [1]: launchctl bootstrap gui/1001 ...
+    failed [rc 5]: Bootstrap failed: 5: Input/output error'."""
+    t.conf(RULES)
+    rc, _so, se = t.cli("install")
+    t.ok(rc == 0, f"installed, running [rc {rc}] {se.strip()}")
+    with open(t.path("linger"), "w") as f:
+        f.write("3\n")      # bootout returns; the old agent stays listed for 3 more prints
+    plist = t.path("Library/LaunchAgents/test.my-audio.plist")
+    with open(plist, "ab") as f:
+        f.write(b"<!-- changed -->\n")
+    rc, so, se = t.cli("-V", "install")
+    t.ok(rc == 0 and "the plist differed" in so and "ERROR" not in se,
+         f"the plist changed, the agent running: bootout, wait, bootstrap [rc {rc}] {se.strip()[:120]}")
+    t.ok("the old agent left launchd after" in so, "-V says how long the old agent took to leave")
+    with open(t.path("launchctl.log")) as f:
+        calls = [ln.split()[0] for ln in f.read().splitlines()]
+    last = len(calls) - 1 - calls[::-1].index("bootout")
+    t.ok(calls[last + 1:].count("print") >= 4 and "bootstrap" in calls[last + 1:],
+         f"bootstrap only once print no longer finds it: {' '.join(calls[last:])}")
+
+
 def t_cpu_budget(t: T) -> None:
     """The agent inside my-load's CPU budget. The failing budget is ada's, 2026-12-17:
     `my-load budget` -> 'ERROR 048: run: /var/lib/mine/my-load/run is not the
@@ -1787,6 +1839,7 @@ TESTS: list[tuple[str, Callable[[T], None]]] = [
     ("-Q: nothing on stdout, errors still on stderr", t_quiet),
     ("verbs: dashed and unknown forms answered", t_verbs),
     ("install: plist with the installing Python, idempotent", t_install),
+    ("install: over a running agent, bootstrap waits until bootout is through", t_install_waits_for_bootout),
     ("install: the agent inside my-load's CPU budget; a failing budget starts it at once", t_cpu_budget),
     ("uninstall: shows without go, does with go", t_uninstall_guard),
     ("signals: Ctrl-C exits 130 in one line, SIGTERM stops cleanly", t_sigint),
