@@ -31,8 +31,8 @@ from typing import Callable, Final, NoReturn, Sequence, cast
 # SCRIPT_COMMIT is the commit that release built on, written by the release
 # (and by --stamp-version), so a copy with no git beside it can still say what
 # it is.
-SCRIPT_VERSION: Final = "v0.1"
-SCRIPT_COMMIT: Final = "c34528d"
+SCRIPT_VERSION: Final = "v0.2"
+SCRIPT_COMMIT: Final = "c567f40"
 __copyleft__ = "Copyleft (ↄ) 2026 Tormen <tormen@mail.ch>"
 __license__ = "All rights reversed."
 
